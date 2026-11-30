@@ -34,7 +34,9 @@
 #include <tf2/time.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 #ifdef FASTLIO_HEADLESS
+#include "fast_lio/bootstrap_motion.hpp"
 #include <geometry_msgs/msg/twist_stamped.hpp>
+#include <pcl_conversions/pcl_conversions.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Vector3.h>
 #endif
@@ -257,6 +259,151 @@ bool stamp_is_zero(const builtin_interfaces::msg::Time & stamp)
   return stamp.sec == 0 && stamp.nanosec == 0U;
 }
 
+#ifdef FASTLIO_HEADLESS
+double stamp_seconds(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<double>(stamp.sec) + stamp.nanosec * 1e-9;
+}
+
+std::optional<BodyMotion> motion_at_imu(
+  const tf2::BufferCore & static_tf, const std::string & imu_frame,
+  const geometry_msgs::msg::TwistStamped & message)
+{
+  const auto & linear = message.twist.linear;
+  const auto & angular = message.twist.angular;
+  tf2::Quaternion rotation(0.0, 0.0, 0.0, 1.0);
+  tf2::Vector3 translation(0.0, 0.0, 0.0);
+  if (message.header.frame_id != imu_frame) {
+    const auto imu_from_twist = static_tf.lookupTransform(
+      imu_frame, message.header.frame_id, tf2::TimePointZero);
+    const auto & q = imu_from_twist.transform.rotation;
+    const auto & t = imu_from_twist.transform.translation;
+    rotation = tf2::Quaternion(q.x, q.y, q.z, q.w);
+    translation = tf2::Vector3(t.x, t.y, t.z);
+  }
+  if (!std::isfinite(rotation.length2()) || rotation.length2() <= 1e-12 ||
+    !std::isfinite(translation.x()) || !std::isfinite(translation.y()) ||
+    !std::isfinite(translation.z()))
+  {
+    return std::nullopt;
+  }
+  rotation.normalize();
+  const auto omega_imu = tf2::quatRotate(
+    rotation, tf2::Vector3(angular.x, angular.y, angular.z));
+  const auto velocity_imu = tf2::quatRotate(
+    rotation, tf2::Vector3(linear.x, linear.y, linear.z)) - omega_imu.cross(translation);
+  return BodyMotion{
+    stamp_seconds(message.header.stamp),
+    Eigen::Vector3d(velocity_imu.x(), velocity_imu.y(), velocity_imu.z()),
+    Eigen::Vector3d(omega_imu.x(), omega_imu.y(), omega_imu.z())};
+}
+
+BootstrapPose output_pose(const SlamResult & result)
+{
+  const auto & t = result.map_to_body.transform.translation;
+  const auto & q = result.map_to_body.transform.rotation;
+  return {
+    stamp_seconds(result.map_to_body.header.stamp),
+    Eigen::Vector3d(t.x, t.y, t.z), Eigen::Quaterniond(q.w, q.x, q.y, q.z)};
+}
+
+struct QueuedBootstrap
+{
+  SlamResult result;
+  rcutils_time_point_value_t record_time;
+};
+
+std::size_t deskew_startup(
+  std::vector<QueuedBootstrap> & pending, const std::vector<BodyMotion> & motion,
+  const SlamResult * anchor)
+{
+  if (pending.empty()) {
+    return 0;
+  }
+  const auto path = anchor ? bootstrap_trajectory(
+    motion, pending.front().result.raw_scan_start_sec, output_pose(*anchor)) : std::nullopt;
+  if (!path) {
+    std::cerr << "Warning: startup deskew not applied: missing trustworthy vehicle twist "
+              << "coverage or deskewed anchor for " << pending.size() << " scan(s)\n";
+    return 0;
+  }
+  if (path->empty()) {
+    std::cout << "Startup deskew: stationary vehicle; leaving bootstrap scans unchanged\n";
+    return 0;
+  }
+
+  // Validate the entire prefix before rewriting anything. Float curvature and
+  // ROS epoch stamps can differ by sub-microseconds at a scan boundary.
+  constexpr double time_roundoff = 2e-6;
+  double previous_end = path->front().stamp;
+  for (const auto & item : pending) {
+    const auto & scan = item.result;
+    const auto pose = output_pose(scan);
+    if (!(pose.stamp > previous_end && pose.stamp <= path->back().stamp) ||
+      !pose.position.allFinite() || !pose.rotation.coeffs().allFinite() ||
+      std::abs(pose.rotation.norm() - 1.0) > 1e-6 ||
+      !std::isfinite(scan.raw_scan_start_sec) ||
+      scan.raw_scan_start_sec < path->front().stamp ||
+      scan.raw_scan_start_sec >= pose.stamp ||
+      scan.raw_point_offsets_ms.size() !=
+      static_cast<std::size_t>(scan.registered_cloud.width) * scan.registered_cloud.height ||
+      std::any_of(
+        scan.raw_point_offsets_ms.begin(), scan.raw_point_offsets_ms.end(),
+        [&](float offset) {
+          return !std::isfinite(offset) || offset < 0 ||
+                 scan.raw_scan_start_sec + offset * 1e-3 > pose.stamp + time_roundoff;
+        }))
+    {
+      std::cerr << "Warning: startup deskew not applied: invalid bootstrap scan timing/pose\n";
+      return 0;
+    }
+    previous_end = pose.stamp;
+  }
+
+  for (auto & item : pending) {
+    auto & scan = item.result;
+    const auto original_pose = output_pose(scan);
+    const auto end_pose = interpolate_bootstrap_pose(*path, original_pose.stamp);
+    auto & t = scan.map_to_body.transform.translation;
+    auto & q = scan.map_to_body.transform.rotation;
+    t.x = scan.pose.pose.position.x = end_pose.position.x();
+    t.y = scan.pose.pose.position.y = end_pose.position.y();
+    t.z = scan.pose.pose.position.z = end_pose.position.z();
+    q.x = end_pose.rotation.x();
+    q.y = end_pose.rotation.y();
+    q.z = end_pose.rotation.z();
+    q.w = end_pose.rotation.w();
+    scan.pose.pose.orientation = q;
+
+    // Undo the old rigid scan-end pose to recover body-frame points (with
+    // LiDAR extrinsics already applied), then place each point at its own time.
+    pcl::PointCloud<pcl::PointXYZINormal> cloud;
+    pcl::fromROSMsg(scan.registered_cloud, cloud);
+    for (std::size_t i = 0; i < cloud.size(); ++i) {
+      auto & point = cloud[i];
+      const auto pose = interpolate_bootstrap_pose(
+        *path, scan.raw_scan_start_sec + scan.raw_point_offsets_ms[i] * 1e-3);
+      const Eigen::Vector3d raw_in_body = original_pose.rotation.conjugate() *
+        (Eigen::Vector3d(point.x, point.y, point.z) - original_pose.position);
+      const Eigen::Vector3d world = pose.rotation * raw_in_body + pose.position;
+      point.x = static_cast<float>(world.x());
+      point.y = static_cast<float>(world.y());
+      point.z = static_cast<float>(world.z());
+    }
+    const auto header = scan.registered_cloud.header;
+    pcl::toROSMsg(cloud, scan.registered_cloud);
+    scan.registered_cloud.header = header;
+  }
+  std::cout << "Startup deskew: anchored to the first deskewed scan; "
+            << "constant-twist edge estimate before first sample "
+            << std::max(0.0, motion.front().stamp - path->front().stamp) * 1e3
+            << " ms, after last sample "
+            << std::max(0.0, path->back().stamp - motion.back().stamp) * 1e3
+            << " ms\n";
+  return pending.size();
+}
+#endif
+
 bool same_serialized_record(
   const rosbag2_storage::SerializedBagMessage & expected,
   const rosbag2_storage::SerializedBagMessage & actual)
@@ -401,6 +548,9 @@ int transform_bag(const Options & options, SlamEngine & engine)
   std::uint64_t processed_scan_records = 0;
   std::uint64_t consumed_without_solution = 0;
   std::uint64_t bootstrap_records = 0;
+#ifdef FASTLIO_HEADLESS
+  std::size_t deskewed_bootstrap_records = 0;
+#endif
   std::uint64_t optimized_solution_records = 0;
   std::uint64_t registered_cloud_records = 0;
   std::uint64_t bridge_records = 0;
@@ -514,6 +664,54 @@ int transform_bag(const Options & options, SlamEngine & engine)
     bool bridge_written = false;
     nav_msgs::msg::Path cumulative_path;
     rcutils_time_point_value_t final_solution_timestamp = 0;
+    auto write_result = [&](SlamResult & solution, rcutils_time_point_value_t record_time) {
+        cumulative_path.header = solution.pose.header;
+        cumulative_path.poses.push_back(solution.pose);
+        tf2_msgs::msg::TFMessage tf_message;
+        tf_message.transforms.push_back(std::move(solution.map_to_body));
+        write_generated(writer, tf_message, kTfTopic, record_time);
+        write_generated(writer, solution.registered_cloud, kRegisteredCloudTopic, record_time);
+        ++registered_cloud_records;
+        final_solution_timestamp = record_time;
+      };
+#ifdef FASTLIO_HEADLESS
+    constexpr std::size_t max_pending_bootstrap = 8;
+    constexpr std::size_t max_startup_motion_samples = 256;
+    bool awaiting_startup_anchor = true;
+    std::vector<geometry_msgs::msg::TwistStamped> startup_twists;
+    std::vector<QueuedBootstrap> pending_bootstrap;
+    auto flush_startup = [&](const SlamResult * anchor) {
+        std::vector<BodyMotion> startup_motion;
+        if (anchor && !pending_bootstrap.empty()) {
+          // Earlier twists can precede the first recorded /tf_static. Resolve
+          // them now, for output only. Never feed delayed twists to the EKF.
+          for (const auto & twist : startup_twists) {
+            try {
+              if (auto motion = motion_at_imu(static_tf_buffer, engine.imu_frame(), twist)) {
+                startup_motion.push_back(*motion);
+              }
+            } catch (const tf2::TransformException &) {
+              // Still no static sensor chain for this measurement.
+            }
+          }
+          std::stable_sort(
+            startup_motion.begin(), startup_motion.end(),
+            [](const BodyMotion & a, const BodyMotion & b) {return a.stamp < b.stamp;});
+          startup_motion.erase(
+            std::unique(
+              startup_motion.begin(), startup_motion.end(),
+              [](const BodyMotion & a, const BodyMotion & b) {return a.stamp == b.stamp;}),
+            startup_motion.end());
+        }
+        deskewed_bootstrap_records = deskew_startup(pending_bootstrap, startup_motion, anchor);
+        for (auto & item : pending_bootstrap) {
+          write_result(item.result, item.record_time);
+        }
+        pending_bootstrap.clear();
+        startup_twists.clear();
+        awaiting_startup_anchor = false;
+      };
+#endif
 
     std::cout << "Reading " << input_metadata.message_count
               << " input records in ROS 2 storage order..." << std::endl;
@@ -601,34 +799,19 @@ int transform_bag(const Options & options, SlamEngine & engine)
           {
             continue;
           }
-          tf2::Quaternion rotation(0.0, 0.0, 0.0, 1.0);
-          tf2::Vector3 translation(0.0, 0.0, 0.0);
-          if (header.frame_id != engine.imu_frame()) {
-            const auto imu_from_twist = static_tf_buffer.lookupTransform(
-              engine.imu_frame(), header.frame_id, tf2::TimePointZero);
-            const auto &q = imu_from_twist.transform.rotation;
-            const auto &t = imu_from_twist.transform.translation;
-            rotation = tf2::Quaternion(q.x, q.y, q.z, q.w);
-            translation = tf2::Vector3(t.x, t.y, t.z);
+          if (awaiting_startup_anchor && startup_twists.size() < max_startup_motion_samples) {
+            startup_twists.push_back(*message);
           }
-          if (!std::isfinite(rotation.length2()) || rotation.length2() <= 1e-12 ||
-              !std::isfinite(translation.x()) || !std::isfinite(translation.y()) ||
-              !std::isfinite(translation.z()))
-          {
+          const auto motion = motion_at_imu(static_tf_buffer, engine.imu_frame(), *message);
+          if (!motion) {
             continue;
           }
-          rotation.normalize();
-          const auto omega_imu = tf2::quatRotate(
-            rotation, tf2::Vector3(angular.x, angular.y, angular.z));
-          const auto velocity_imu = tf2::quatRotate(
-            rotation, tf2::Vector3(linear.x, linear.y, linear.z)) -
-            omega_imu.cross(translation);
           auto prior = std::make_unique<geometry_msgs::msg::Vector3Stamped>();
           prior->header = header;
           prior->header.frame_id = engine.imu_frame();
-          prior->vector.x = velocity_imu.x();
-          prior->vector.y = velocity_imu.y();
-          prior->vector.z = velocity_imu.z();
+          prior->vector.x = motion->velocity.x();
+          prior->vector.y = motion->velocity.y();
+          prior->vector.z = motion->velocity.z();
           engine.feed_body_velocity(std::move(prior));
           sensor_record = true;
         } catch (const std::exception &) {
@@ -665,20 +848,27 @@ int transform_bag(const Options & options, SlamEngine & engine)
         } else {
           ++optimized_solution_records;
         }
-        cumulative_path.header.frame_id = solution.pose.header.frame_id;
-        cumulative_path.header.stamp = solution.pose.header.stamp;
-        cumulative_path.poses.push_back(solution.pose);
-
-        tf2_msgs::msg::TFMessage tf_message;
-        tf_message.transforms.push_back(std::move(solution.map_to_body));
-        write_generated(
-          writer, tf_message, kTfTopic, lidar_record_timestamp);
-        write_generated(
-          writer, solution.registered_cloud, kRegisteredCloudTopic, lidar_record_timestamp);
-        ++registered_cloud_records;
-        final_solution_timestamp = lidar_record_timestamp;
+#ifdef FASTLIO_HEADLESS
+        if (awaiting_startup_anchor) {
+          if (!solution.raw_point_offsets_ms.empty()) {
+            if (pending_bootstrap.size() < max_pending_bootstrap) {
+              pending_bootstrap.push_back({std::move(solution), lidar_record_timestamp});
+              continue;
+            }
+            flush_startup(nullptr);
+          } else {
+            flush_startup(&solution);
+          }
+        }
+#endif
+        write_result(solution, lidar_record_timestamp);
       }
     }
+#ifdef FASTLIO_HEADLESS
+    if (awaiting_startup_anchor) {
+      flush_startup(nullptr);
+    }
+#endif
 
     if (copied_records != input_metadata.message_count) {
       throw std::runtime_error(
@@ -761,6 +951,9 @@ int transform_bag(const Options & options, SlamEngine & engine)
             << "  IMU records fed:     " << imu_records << "\n"
             << "  LiDAR scans processed:" << processed_scan_records << "\n"
             << "  bootstrap estimates: " << bootstrap_records << "\n"
+#ifdef FASTLIO_HEADLESS
+            << "  startup scans deskewed using vehicle twist: " << deskewed_bootstrap_records << "\n"
+#endif
             << "  optimized solutions: " << optimized_solution_records << "\n"
             << "  all result frames:   "
             << (bootstrap_records + optimized_solution_records) << "\n"

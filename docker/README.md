@@ -50,3 +50,12 @@ You can combine `--rebuild` with a custom workflow file. The output preserves
 every original message and bag timestamp, then adds FAST-LIO `/tf`,
 `/tf_static`, `/path`, and `/cloud_registered` records. The completion summary
 reports bootstrap estimates separately from optimized solutions.
+
+For timed AUTOWARE scans at a moving bag start, headless export uses a short
+sequence of measured `/vehicle/twist` samples and the first already-deskewed
+pose to reconstruct motion for the earlier raw bootstrap scans. It corrects
+their registered points, `map→body` transforms and path entries together.
+The SLAM filter, map initialisation and optimized results are unchanged.
+Stationary starts are left alone. If the motion samples or scan timing are
+insufficient, the original bootstrap output is kept with a warning. No
+additional workflow parameters are required.

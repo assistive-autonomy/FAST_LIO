@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -36,6 +37,12 @@ struct SlamResult
   geometry_msgs::msg::TransformStamped map_to_body;
   geometry_msgs::msg::PoseStamped pose;
   sensor_msgs::msg::PointCloud2 registered_cloud;
+#ifdef FASTLIO_HEADLESS
+  // Present only when the exported cloud used raw, timed AUTOWARE points.
+  // The bag writer may reconstruct these output records; SLAM never sees them.
+  double raw_scan_start_sec = 0.0;
+  std::vector<float> raw_point_offsets_ms;
+#endif
 };
 
 class SlamEngine

@@ -1083,6 +1083,7 @@ public:
         fast_lio::headless::SlamResult & result) override
     {
         headless_bootstrap_ready_ = false;
+        headless_bootstrap_raw_ = false;
         headless_bootstrap_cloud_.reset();
         bool consumed = false;
         if (!process_scan(consumed))
@@ -1093,6 +1094,15 @@ public:
                 result.pose = make_body_pose();
                 result.registered_cloud =
                     make_registered_frame_world(headless_bootstrap_cloud_);
+                if (headless_bootstrap_raw_ && p_pre->lidar_type == AUTOWARE)
+                {
+                    result.raw_scan_start_sec = Measures.lidar_beg_time;
+                    result.raw_point_offsets_ms.reserve(headless_bootstrap_cloud_->size());
+                    for (const auto & point : headless_bootstrap_cloud_->points)
+                    {
+                        result.raw_point_offsets_ms.push_back(point.curvature);
+                    }
+                }
                 return fast_lio::headless::ProcessStatus::bootstrap;
             }
             return consumed ? fast_lio::headless::ProcessStatus::consumed :
@@ -1108,7 +1118,7 @@ public:
 
 private:
 #ifdef FASTLIO_HEADLESS
-    void prepare_headless_bootstrap(const PointCloudXYZI::Ptr & cloud)
+    void prepare_headless_bootstrap(const PointCloudXYZI::Ptr & cloud, bool raw)
     {
         state_point = kf.get_x();
         // IMU_init normally installs these configured extrinsics on the second scan. The first
@@ -1122,6 +1132,7 @@ private:
         geoQuat.z = state_point.rot.coeffs()[2];
         geoQuat.w = state_point.rot.coeffs()[3];
         headless_bootstrap_cloud_ = cloud;
+        headless_bootstrap_raw_ = raw;
         headless_bootstrap_ready_ = true;
     }
 #endif
@@ -1178,7 +1189,7 @@ private:
                 p_imu->first_lidar_time = first_lidar_time;
                 flg_first_scan = false;
 #ifdef FASTLIO_HEADLESS
-                prepare_headless_bootstrap(Measures.lidar);
+                prepare_headless_bootstrap(Measures.lidar, true);
 #endif
                 return false;
             }
@@ -1204,7 +1215,7 @@ private:
 #ifdef FASTLIO_HEADLESS
                 if (imu_was_initializing)
                 {
-                    prepare_headless_bootstrap(Measures.lidar);
+                    prepare_headless_bootstrap(Measures.lidar, true);
                     return false;
                 }
 #endif
@@ -1239,7 +1250,7 @@ private:
 #ifdef FASTLIO_HEADLESS
                 if (ikdtree.Root_Node != nullptr)
                 {
-                    prepare_headless_bootstrap(feats_undistort);
+                    prepare_headless_bootstrap(feats_undistort, false);
                 }
 #endif
                 return false;
@@ -1397,6 +1408,7 @@ private:
     ofstream fout_pre, fout_out, fout_dbg;
 #ifdef FASTLIO_HEADLESS
     bool headless_bootstrap_ready_ = false;
+    bool headless_bootstrap_raw_ = false;
     PointCloudXYZI::Ptr headless_bootstrap_cloud_;
 #endif
 };
